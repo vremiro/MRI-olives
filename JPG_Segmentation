@@ -1,0 +1,506 @@
+# -*- coding: utf-8 -*-
+"""
+Tree-Grouped 5-Fold Cross-Validation Training, Evaluation, and Out-of-Fold Mask Inference (JPG, YOLO26m-seg).
+
+This script performs deterministic 5-fold cross-validation grouped by physical tree (20 trees -> 4 trees/fold)
+for JPG olive MRI segmentation ('flesh' and 'pit' masks), computes COCO mAP and Dice metrics on the validation fold, 
+and exports out-of-fold binary masks for the validation trees' regression slices.
+"""
+import os
+os.environ["PYTORCH_CUDA_ALLOC_CONF"] = "expandable_segments:True"
+
+%pip install -U -q ultralytics
+
+import gc
+import json
+import re
+import shutil
+import zipfile
+from pathlib import Path
+
+import cv2
+import numpy as np
+import pandas as pd
+import torch
+import yaml
+from ultralytics import YOLO
+from ultralytics.data.utils import check_det_dataset
+
+# ==============================================================================
+# 1. GENERAL CONFIGURATION (INPUT/OUTPUT PATHS)
+# ==============================================================================
+FORMATO = "JPG"
+FOLD = 0         # Validation fold index: 0, 1, 2, 3, or 4
+
+DATA_YAML_PATH = "data/yolo_dataset_JPG/data.yaml"          # Path to Ultralytics YOLO dataset configuration file
+RUTA_IMAGENES_REGRESION = "data/regression_images_JPG"      # Directory with JPG MRI slices for out-of-fold mask inference
+OUTPUT_BASE_DIR = Path("outputs").resolve()             # Base directory for weights, logs, masks, and ZIP archives
+
+CONF_UMBRAL = 0.45
+IOU_UMBRAL = 0.50
+
+# ==============================================================================
+# 2. DETERMINISTIC 5-FOLD TREE PARTITIONING & HELPER FUNCTIONS
+# ==============================================================================
+DEVICE = 0 if torch.cuda.is_available() else "cpu"
+
+work_dir = OUTPUT_BASE_DIR / f"resultado_{FORMATO}_fold_{FOLD}"
+work_dir.mkdir(parents=True, exist_ok=True)
+
+pesos_dir = OUTPUT_BASE_DIR / "pesos_yolo"
+pesos_dir.mkdir(parents=True, exist_ok=True)
+
+data_cfg = check_det_dataset(DATA_YAML_PATH)
+names_dict = data_cfg["names"] if isinstance(data_cfg["names"], dict) else dict(enumerate(data_cfg["names"]))
+
+id_flesh = [int(k) for k, v in names_dict.items() if str(v).lower() == "flesh"][0]
+id_pit = [int(k) for k, v in names_dict.items() if str(v).lower() == "pit"][0]
+CLASES_TEJIDO = {id_flesh: "flesh", id_pit: "pit"}
+
+
+def obtener_arbol(texto):
+    """Extract normalized physical tree ID (e.g., 'arbol_01') from filename."""
+    m = re.search(r"arbol_(\d+)", str(texto), re.IGNORECASE)
+    if not m:
+        raise ValueError(f"'arbol_XX' pattern not found in: {texto}")
+    return f"arbol_{int(m.group(1)):02d}"
+
+
+def listar_imagenes(origen):
+    """Recursively list image paths from a directory, .txt manifest, or list of paths."""
+    exts = {".jpg", ".jpeg", ".png", ".tif", ".tiff"}
+    rutas = []
+    if isinstance(origen, (str, Path)):
+        p = Path(origen)
+        if p.is_file() and p.suffix == ".txt":
+            rutas = [str(Path(line.strip()).resolve()) for line in p.read_text().splitlines() if line.strip()]
+        elif p.is_dir():
+            rutas = [str(f.resolve()) for f in p.rglob("*") if f.suffix.lower() in exts]
+    elif isinstance(origen, list):
+        for item in origen:
+            rutas.extend(listar_imagenes(item))
+    return sorted(list(set(rutas)))
+
+
+def extraer_mascara_nativa(mask_tensor, orig_h, orig_w):
+    """Unpad and resize predicted YOLO mask tensor back to native image resolution."""
+    m = mask_tensor.cpu().numpy() if torch.is_tensor(mask_tensor) else np.asarray(mask_tensor)
+    if m.shape == (orig_h, orig_w):
+        return (m > 0.5).astype(np.uint8)
+    mh, mw = m.shape
+    gain = min(mh / orig_h, mw / orig_w)
+    pad_w = (mw - orig_w * gain) / 2.0
+    pad_h = (mh - orig_h * gain) / 2.0
+    top = max(0, int(round(pad_h - 0.1)))
+    bottom = min(mh, int(round(mh - pad_h + 0.1)))
+    left = max(0, int(round(pad_w - 0.1)))
+    right = min(mw, int(round(mw - pad_w + 0.1)))
+    m_recortada = m[top:bottom, left:right]
+    m_reescalada = cv2.resize(m_recortada, (orig_w, orig_h), interpolation=cv2.INTER_LINEAR)
+    return (m_reescalada > 0.5).astype(np.uint8)
+
+
+def mascara_a_caja(mask):
+    """Compute tight bounding box [x1, y1, x2, y2] from a binary mask."""
+    ys, xs = np.where(mask > 0)
+    if len(xs) == 0:
+        return None
+    return np.array([xs.min(), ys.min(), xs.max() + 1, ys.max() + 1], dtype=np.float32)
+
+
+def construir_olivas_y_cajas(instancias_flesh, instancias_pit):
+    """Merge mesocarp and endocarp instances into whole-olive masks and bounding boxes."""
+    kernel_dil = np.ones((5, 5), np.uint8)
+    kernel_close = np.ones((3, 3), np.uint8)
+    pits_usados = set()
+    olives_mask = []
+    olives_box = []
+
+    for m_flesh, conf_f in instancias_flesh:
+        m_oliva = m_flesh.copy()
+        zona_busqueda = cv2.dilate(m_flesh, kernel_dil, iterations=1)
+        confs = [conf_f]
+
+        for p_idx, (m_pit, conf_p) in enumerate(instancias_pit):
+            if np.logical_and(zona_busqueda > 0, m_pit > 0).sum() > 0.5 * (m_pit > 0).sum():
+                m_oliva = np.maximum(m_oliva, m_pit)
+                confs.append(conf_p)
+                pits_usados.add(p_idx)
+
+        m_oliva = cv2.morphologyEx(m_oliva, cv2.MORPH_CLOSE, kernel_close)
+        caja = mascara_a_caja(m_oliva)
+        if caja is not None:
+            conf_conjunta = float(np.mean(confs))
+            olives_mask.append((m_oliva, conf_conjunta))
+            olives_box.append((caja, conf_conjunta))
+
+    for p_idx, (m_pit, conf_p) in enumerate(instancias_pit):
+        if p_idx not in pits_usados:
+            caja = mascara_a_caja(m_pit)
+            if caja is not None:
+                olives_mask.append((m_pit.copy(), float(conf_p)))
+                olives_box.append((caja, float(conf_p)))
+
+    return olives_mask, olives_box
+
+
+def extraer_instancias_y_mascaras(r, h, w):
+    """Post-process YOLO predictions: deduplicate pits, enforce mutual exclusivity, and build whole-olive instances."""
+    pr_f_raw, pr_p_cand = [], []
+    mask_flesh_union = np.zeros((h, w), dtype=np.uint8)
+
+    if r.masks is not None and r.boxes is not None:
+        orden = torch.argsort(r.boxes.conf, descending=True)
+        for idx in orden:
+            cid = int(r.boxes.cls[idx].item())
+            if cid not in CLASES_TEJIDO:
+                continue
+            conf = float(r.boxes.conf[idx].item())
+            m_bin = extraer_mascara_nativa(r.masks.data[idx], h, w)
+            if m_bin.sum() == 0:
+                continue
+            if cid == id_flesh:
+                pr_f_raw.append((m_bin, conf))
+                mask_flesh_union |= m_bin
+            elif cid == id_pit:
+                if not any(
+                    (np.logical_and(m_bin > 0, p[0] > 0).sum() / max(1, np.logical_or(m_bin > 0, p[0] > 0).sum())) > 0.30
+                    for p in pr_p_cand
+                ):
+                    pr_p_cand.append((m_bin, conf))
+
+    pr_p_limpios = []
+    mask_pit_union = np.zeros((h, w), dtype=np.uint8)
+    for m_p, c_p in pr_p_cand:
+        fruto_local = ((mask_flesh_union > 0) | (m_p > 0)).astype(np.uint8)
+        num_l, labels_cc = cv2.connectedComponents(fruto_local)
+        es_entera = False
+        if num_l > 1:
+            vals, counts = np.unique(labels_cc[m_p > 0], return_counts=True)
+            validos = vals > 0
+            if np.any(validos):
+                cc_id = vals[validos][np.argmax(counts[validos])]
+                reg = (labels_cc == cc_id)
+                if (reg & (mask_flesh_union > 0)).sum() > 0 and ((m_p > 0).sum() / reg.sum()) > 0.60:
+                    es_entera = True
+        if not es_entera:
+            pr_p_limpios.append((m_p, c_p))
+            mask_pit_union |= m_p
+
+    pr_f_limpios = []
+    mask_flesh_clean = np.zeros((h, w), dtype=np.uint8)
+    for m_f, c_f in pr_f_raw:
+        m_f_sin_pit = m_f.copy()
+        m_f_sin_pit[mask_pit_union > 0] = 0
+        m_f_c = m_f_sin_pit if m_f_sin_pit.sum() > 0 else m_f.copy()
+        if m_f_c.sum() > 0:
+            pr_f_limpios.append((m_f_c, c_f))
+            mask_flesh_clean |= m_f_c
+
+    pr_o_mask, pr_o_box = construir_olivas_y_cajas(pr_f_limpios, pr_p_limpios)
+    kernel = np.ones((3, 3), np.uint8)
+    mask_olive_union = cv2.morphologyEx(np.maximum(mask_flesh_clean, mask_pit_union), cv2.MORPH_CLOSE, kernel)
+
+    instancias = {
+        "flesh": pr_f_limpios,
+        "pit": pr_p_limpios,
+        "olive_mask": pr_o_mask,
+        "olive_box": pr_o_box,
+    }
+    mascaras = {
+        "flesh": mask_flesh_clean,
+        "pit": mask_pit_union,
+        "olive": mask_olive_union,
+    }
+    return instancias, mascaras
+
+
+def calcular_ap_coco(preds_por_img, gts_por_img, modo="mask"):
+    """Compute Precision, Recall, mAP50, and mAP50-95 using Mask IoU or Box IoU."""
+    iou_umbral_vec = np.linspace(0.50, 0.95, 10)
+    total_gt = sum(len(g) for g in gts_por_img)
+    if total_gt == 0:
+        return np.nan, np.nan, np.nan, np.nan
+
+    registros = [(conf, img_idx, item) for img_idx, preds in enumerate(preds_por_img) for item, conf in preds]
+    if not registros:
+        return 0.0, 0.0, 0.0, 0.0
+
+    registros.sort(key=lambda x: x[0], reverse=True)
+    tp = np.zeros((len(registros), 10), dtype=np.float32)
+    gt_usados = {i: np.zeros((len(gts_por_img[i]), 10), dtype=bool) for i in range(len(gts_por_img))}
+
+    for p_idx, (conf, img_idx, pred_item) in enumerate(registros):
+        gts = gts_por_img[img_idx]
+        if not gts:
+            continue
+
+        ious = np.zeros(len(gts), dtype=np.float32)
+        if modo == "box":
+            gt_arr = np.asarray(gts, dtype=np.float32)
+            ix1 = np.maximum(pred_item[0], gt_arr[:, 0])
+            iy1 = np.maximum(pred_item[1], gt_arr[:, 1])
+            ix2 = np.minimum(pred_item[2], gt_arr[:, 2])
+            iy2 = np.minimum(pred_item[3], gt_arr[:, 3])
+            inter = np.maximum(0.0, ix2 - ix1) * np.maximum(0.0, iy2 - iy1)
+            area_p = (pred_item[2] - pred_item[0]) * (pred_item[3] - pred_item[1])
+            area_g = (gt_arr[:, 2] - gt_arr[:, 0]) * (gt_arr[:, 3] - gt_arr[:, 1])
+            union = area_p + area_g - inter
+            ious = np.where(union > 0, inter / union, 0.0)
+        else:
+            p_bool = pred_item > 0
+            p_area = p_bool.sum()
+            for g_idx, m_gt in enumerate(gts):
+                g_bool = m_gt > 0
+                inter = np.logical_and(p_bool, g_bool).sum()
+                union = p_area + g_bool.sum() - inter
+                ious[g_idx] = inter / union if union > 0 else 0.0
+
+        for t_idx, thr in enumerate(iou_umbral_vec):
+            candidatos = np.where((ious >= thr) & (~gt_usados[img_idx][:, t_idx]))[0]
+            if len(candidatos) > 0:
+                mejor_gt = candidatos[np.argmax(ious[candidatos])]
+                gt_usados[img_idx][mejor_gt, t_idx] = True
+                tp[p_idx, t_idx] = 1.0
+
+    tpc = np.cumsum(tp, axis=0)
+    fpc = np.cumsum(1.0 - tp, axis=0)
+    rec = tpc / (total_gt + 1e-16)
+    prec = tpc / (tpc + fpc + 1e-16)
+
+    trapz_fn = getattr(np, "trapezoid", getattr(np, "trapz", None))
+    aps = np.zeros(10, dtype=np.float32)
+    x_interp = np.linspace(0, 1, 101)
+    for t_idx in range(10):
+        mrec = np.concatenate(([0.0], rec[:, t_idx], [1.0]))
+        mpre = np.concatenate(([1.0], prec[:, t_idx], [0.0]))
+        mpre = np.maximum.accumulate(mpre[::-1])[::-1]
+        aps[t_idx] = trapz_fn(np.interp(x_interp, mrec, mpre), x_interp)
+
+    f1 = 2.0 * prec[:, 0] * rec[:, 0] / (prec[:, 0] + rec[:, 0] + 1e-16)
+    best_i = int(np.argmax(f1))
+    return float(prec[best_i, 0]), float(rec[best_i, 0]), float(aps[0]), float(aps.mean())
+
+
+todas_imagenes_seg = sorted(list(set(listar_imagenes(data_cfg["train"]) + listar_imagenes(data_cfg["val"]))))
+arboles_seg = [obtener_arbol(Path(p).stem) for p in todas_imagenes_seg]
+arboles_unicos = sorted(list(set(arboles_seg)))
+
+rng = np.random.default_rng(seed=42)
+arboles_barajados = list(rng.permutation(arboles_unicos))
+folds_arboles = {f"fold_{k}": [str(a) for a in arboles_barajados[k::5]] for k in range(5)}
+
+with open(work_dir / "particion_20_arboles.json", "w") as f:
+    json.dump(folds_arboles, f, indent=2)
+
+arboles_val = set(folds_arboles[f"fold_{FOLD}"])
+imgs_train = [img for img, arb in zip(todas_imagenes_seg, arboles_seg) if arb not in arboles_val]
+imgs_val = [img for img, arb in zip(todas_imagenes_seg, arboles_seg) if arb in arboles_val]
+
+imgs_regresion = [
+    img for img in listar_imagenes(RUTA_IMAGENES_REGRESION)
+    if obtener_arbol(Path(img).stem) in arboles_val
+]
+
+print(f"==================== {FORMATO} | FOLD {FOLD} ====================", flush=True)
+print(f"Train: {len(imgs_train)} imgs | Val: {len(imgs_val)} imgs | Val trees: {sorted(list(arboles_val))}", flush=True)
+print(f"Regression images (val trees only): {len(imgs_regresion)} imgs", flush=True)
+
+# ==============================================================================
+# 3. FOLD MODEL TRAINING (OR CHECKPOINT RECOVERY)
+# ==============================================================================
+train_txt = work_dir / f"train_fold_{FOLD}.txt"
+val_txt = work_dir / f"val_fold_{FOLD}.txt"
+train_txt.write_text("\n".join(imgs_train))
+val_txt.write_text("\n".join(imgs_val))
+
+fold_yaml = work_dir / f"data_fold_{FOLD}.yaml"
+with open(fold_yaml, "w") as f:
+    yaml.safe_dump({
+        "train": str(train_txt.resolve()),
+        "val": str(val_txt.resolve()),
+        "nc": data_cfg["nc"],
+        "names": data_cfg["names"],
+    }, f, sort_keys=False)
+
+best_pt_guardado = pesos_dir / f"best_{FORMATO}_fold_{FOLD}.pt"
+best_pt_run = work_dir / "runs" / f"yolo_fold_{FOLD}" / "weights" / "best.pt"
+best_pt_local = work_dir / f"best_{FORMATO}_fold_{FOLD}.pt"
+
+for candidato in [best_pt_run, best_pt_local]:
+    if not best_pt_guardado.exists() and candidato.exists():
+        shutil.copy2(candidato, best_pt_guardado)
+
+if not best_pt_guardado.exists():
+    print("Starting model training...", flush=True)
+    model = YOLO("yolo26m-seg.pt")
+    model.train(
+        data=str(fold_yaml.resolve()),
+        classes=[id_flesh, id_pit],
+        epochs=100,
+        patience=20,
+        imgsz=640,
+        seed=42,
+        project=str((work_dir / "runs").resolve()),
+        name=f"yolo_fold_{FOLD}",
+        exist_ok=True
+    )
+    shutil.copy2(best_pt_run, best_pt_guardado)
+    del model
+    gc.collect()
+    torch.cuda.empty_cache()
+else:
+    print(f"Checkpoint found at {best_pt_guardado}, skipping training...", flush=True)
+
+shutil.copy2(best_pt_guardado, best_pt_local)
+
+# ==============================================================================
+# 4. EVALUATION (MASK FOR TISSUES / BOX FOR OLIVE) & MASK GENERATION
+# ==============================================================================
+print(f"\n[1/3] Evaluating metrics (Mask: flesh/pit | Box: olive) on {len(imgs_val)} images...", flush=True)
+pred_model = YOLO(str(best_pt_guardado))
+
+gt_flesh_masks, gt_pit_masks, gt_olive_boxes, gt_olive_masks = [], [], [], []
+pr_flesh_masks, pr_pit_masks, pr_olive_boxes, pr_olive_masks = [], [], [], []
+dices = {"flesh": [], "pit": [], "olive": []}
+
+for i in range(0, len(imgs_val), 4):
+    bloque = imgs_val[i:i + 4]
+    preds = pred_model.predict(
+        source=bloque, imgsz=640, batch=4, conf=CONF_UMBRAL, iou=IOU_UMBRAL,
+        classes=[id_flesh, id_pit], retina_masks=True, device=DEVICE, verbose=False
+    )
+    for r in preds:
+        img_p = Path(r.path)
+        partes = list(img_p.parts)
+        if "images" in partes:
+            idx = len(partes) - 1 - partes[::-1].index("images")
+            partes[idx] = "labels"
+        lbl_p = Path(*partes).with_suffix(".txt")
+
+        h, w = r.orig_shape
+        gt_f_list, gt_p_list = [], []
+        gt_pit_union = np.zeros((h, w), dtype=np.uint8)
+
+        if lbl_p.exists():
+            for line in lbl_p.read_text().splitlines():
+                vals = list(map(float, line.strip().split()))
+                if len(vals) > 5:
+                    cid = int(vals[0])
+                    if cid in (id_flesh, id_pit):
+                        m = np.zeros((h, w), dtype=np.uint8)
+                        pts = np.array(vals[1:], dtype=np.float32).reshape(-1, 2)
+                        pts[:, 0] *= w
+                        pts[:, 1] *= h
+                        cv2.fillPoly(m, [np.round(pts).astype(np.int32)], 1)
+                        if cid == id_pit:
+                            gt_p_list.append((m, 1.0))
+                            gt_pit_union |= m
+                        else:
+                            gt_f_list.append((m, 1.0))
+
+        gt_f_limpios = []
+        for m_f, c_f in gt_f_list:
+            m_f_sin_pit = m_f.copy()
+            m_f_sin_pit[gt_pit_union > 0] = 0
+            m_f_c = m_f_sin_pit if m_f_sin_pit.sum() > 0 else m_f.copy()
+            gt_f_limpios.append((m_f_c, c_f))
+
+        gt_o_m, gt_o_b = construir_olivas_y_cajas(gt_f_limpios, gt_p_list)
+        gt_flesh_masks.append([m for m, _ in gt_f_limpios])
+        gt_pit_masks.append([m for m, _ in gt_p_list])
+        gt_olive_masks.append([m for m, _ in gt_o_m])
+        gt_olive_boxes.append([b for b, _ in gt_o_b])
+
+        inst_pred, _ = extraer_instancias_y_mascaras(r, h, w)
+        pr_flesh_masks.append(inst_pred["flesh"])
+        pr_pit_masks.append(inst_pred["pit"])
+        pr_olive_masks.append(inst_pred["olive_mask"])
+        pr_olive_boxes.append(inst_pred["olive_box"])
+
+        for cname, gt_l, pr_l in [
+            ("flesh", gt_flesh_masks[-1], pr_flesh_masks[-1]),
+            ("pit", gt_pit_masks[-1], pr_pit_masks[-1]),
+            ("olive", gt_olive_masks[-1], pr_olive_masks[-1]),
+        ]:
+            gt_u = np.zeros((h, w), dtype=bool)
+            for m in gt_l:
+                gt_u |= (m > 0)
+            pr_u = np.zeros((h, w), dtype=bool)
+            for m, _ in pr_l:
+                pr_u |= (m > 0)
+            denom = gt_u.sum() + pr_u.sum()
+            if denom > 0:
+                dices[cname].append(2.0 * np.logical_and(gt_u, pr_u).sum() / denom)
+
+config_eval = [
+    (id_flesh, "flesh", "Mask", pr_flesh_masks, gt_flesh_masks, "mask"),
+    (id_pit, "pit", "Mask", pr_pit_masks, gt_pit_masks, "mask"),
+    ("union", "olive", "Box", pr_olive_boxes, gt_olive_boxes, "box"),
+]
+
+filas_metricas = []
+for cid, cname, tipo, pr_data, gt_data, modo in config_eval:
+    p_val, r_val, map50_val, map50_95_val = calcular_ap_coco(pr_data, gt_data, modo=modo)
+    filas_metricas.append({
+        "formato": FORMATO,
+        "fold": FOLD,
+        "clase_id": cid,
+        "clase": cname,
+        "metrica": tipo,
+        "arboles_val": ", ".join(sorted(list(arboles_val))),
+        "Precision": p_val,
+        "Recall": r_val,
+        "mAP50": map50_val,
+        "mAP50_95": map50_95_val,
+        "Dice": float(np.mean(dices[cname])) if dices[cname] else np.nan,
+    })
+
+df_seg = pd.DataFrame(filas_metricas)
+df_seg.to_csv(work_dir / f"metricas_segmentacion_{FORMATO}_fold_{FOLD}.csv", index=False)
+print(df_seg.to_string(index=False), flush=True)
+
+carpetas_clase = {}
+for cname in ["flesh", "pit", "olive"]:
+    c_dir = work_dir / f"mascaras_fold_{FOLD}" / cname
+    c_dir.mkdir(parents=True, exist_ok=True)
+    carpetas_clase[cname] = c_dir
+
+total_reg = len(imgs_regresion)
+print(f"\n[2/3] Generating out-of-fold masks for {total_reg} regression images...", flush=True)
+guardadas = 0
+for i in range(0, total_reg, 4):
+    bloque = imgs_regresion[i:i + 4]
+    preds = pred_model.predict(
+        source=bloque, imgsz=640, batch=4, conf=CONF_UMBRAL, iou=IOU_UMBRAL,
+        classes=[id_flesh, id_pit], retina_masks=True, device=DEVICE, verbose=False
+    )
+    for r in preds:
+        nombre_base = Path(r.path).stem
+        h, w = r.orig_shape
+        _, mascaras_img = extraer_instancias_y_mascaras(r, h, w)
+        for cname, c_dir in carpetas_clase.items():
+            cv2.imwrite(
+                str(c_dir / f"{nombre_base}.png"),
+                mascaras_img[cname] * 255,
+                [cv2.IMWRITE_PNG_COMPRESSION, 1]
+            )
+        guardadas += 1
+        if guardadas % 250 == 0 or guardadas == total_reg:
+            print(f"   -> Processed {guardadas}/{total_reg} images", flush=True)
+            gc.collect()
+            torch.cuda.empty_cache()
+
+del pred_model
+gc.collect()
+torch.cuda.empty_cache()
+
+print("\n[3/3] Cleaning temporary files and creating output ZIP...", flush=True)
+shutil.rmtree(work_dir / "runs", ignore_errors=True)
+zip_file = OUTPUT_BASE_DIR / f"mascaras_{FORMATO}_fold_{FOLD}.zip"
+with zipfile.ZipFile(zip_file, "w", compression=zipfile.ZIP_DEFLATED, compresslevel=1) as zf:
+    for file_path in sorted(work_dir.rglob("*")):
+        if file_path.is_file():
+            zf.write(file_path, arcname=file_path.relative_to(work_dir))
+
+print(f"\nFOLD {FOLD} COMPLETED! Output saved to '{zip_file}'", flush=True)
