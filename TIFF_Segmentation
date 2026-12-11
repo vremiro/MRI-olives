@@ -6,7 +6,6 @@ This script performs deterministic 5-fold cross-validation grouped by physical t
 for TIFF olive MRI segmentation ('flesh' and 'pit' masks), computes COCO mAP and Dice metrics on the validation fold, 
 and exports out-of-fold binary masks for the validation trees' regression slices.
 """
-"""
 import os
 os.environ["PYTORCH_CUDA_ALLOC_CONF"] = "expandable_segments:True"
 
